@@ -12,10 +12,11 @@ Aplicación en Streamlit para llamar pacientes por voz (español de Colombia) a 
   - Se pueden cargar más pacientes en cualquier momento.
 - En *Opciones avanzadas* se puede escoger **Fila general compartida**: una sola lista y el consultorio que se desocupe llama al siguiente.
 - Los nombres se **corrigen automáticamente**: primera letra en mayúscula y el resto en minúscula (`MARIA DE LOS ANGELES` → `Maria de los Angeles`). Así la voz no deletrea. También se quitan números, viñetas y signos sobrantes.
-- Cada consultorio tiene su tarjeta en pantalla con los botones **Llamar siguiente**, **Repetir**, **Atendido** y **No llegó** (este último devuelve al paciente al final de su fila). En modo por consultorio cada tarjeta muestra cuántos pacientes le faltan.
+- Cada consultorio tiene su tarjeta en pantalla con los botones **Llamar siguiente**, **Repetir**, **Atendido**, **Llamar después** (pasa al final de la fila) y **No asistió** (queda registrado como no atendido). En modo por consultorio cada tarjeta muestra cuántos pacientes le faltan.
 - Al tercer llamado se anuncia **"Último llamado"** y la tarjeta se pone en rojo.
 - Se pueden **agregar pacientes** durante la jornada (escogiendo el consultorio), al final de la fila o de primero (prioritario), y quitar pacientes de la fila.
-- Muestra los últimos llamados y permite **descargar el historial del día** en CSV (se abre en Excel).
+- **📊 Estadísticas del día:** por consultorio y en total muestra atendidos, no atendidos, en consulta, en espera y % de asistencia. La lista de no atendidos tiene el botón **↩️ Llegó** por si el paciente llega tarde.
+- **⬇️ Descargar estadísticas (Excel)** con las hojas: Resumen, Atendidos, No atendidos, Sin atender aún y Llamados.
 
 ## Cómo ejecutarla
 
