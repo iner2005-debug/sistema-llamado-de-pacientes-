@@ -360,7 +360,7 @@ VALORES_INICIALES = {
     "modo": MODO_POR_CONSULTORIO,
     "consultorios": [],        # [{"nombre": "1", "paciente": None, "llamados": 0, "fila": []}]
     "fila": [],                # fila general (solo en modo compartido)
-    "atendidos": [],
+    "resultados": [],         # [{"hora", "consultorio", "paciente", "resultado", "llamados"}]
     "historial": [],           # registro de cada llamado
     "mensaje": None,
     "audio": None,
@@ -400,7 +400,7 @@ def iniciar_jornada():
         {"nombre": str(i + 1), "paciente": None, "llamados": 0, "fila": []} for i in range(n)
     ]
     st.session_state.fila = []
-    st.session_state.atendidos = []
+    st.session_state.resultados = []
     st.session_state.historial = []
     st.session_state.audio = None
     st.session_state.ultimo_consultorio = None
@@ -492,10 +492,26 @@ def anunciar(i: int):
     })
 
 
-def cerrar_paciente_actual(i: int):
+ATENDIDO = "Atendido"
+NO_ASISTIO = "No asistió"
+
+
+def registrar_resultado(i: int, resultado: str):
+    c = st.session_state.consultorios[i]
+    st.session_state.resultados.append({
+        "hora": ahora(),
+        "i": i,
+        "consultorio": c["nombre"],
+        "paciente": c["paciente"],
+        "resultado": resultado,
+        "llamados": c["llamados"],
+    })
+
+
+def cerrar_paciente_actual(i: int, resultado: str = ATENDIDO):
     c = st.session_state.consultorios[i]
     if c["paciente"]:
-        st.session_state.atendidos.append(c["paciente"])
+        registrar_resultado(i, resultado)
     c["paciente"] = None
     c["llamados"] = 0
 
@@ -526,12 +542,37 @@ def marcar_atendido(i: int):
 
 
 def no_llego(i: int):
+    """El paciente no se presentó todavía: pasa al final de la fila para llamarlo después."""
     c = st.session_state.consultorios[i]
     if c["paciente"]:
         fila_de(i).append(c["paciente"])
-        poner_mensaje("warning", f"↩️ {c['paciente']} no se presentó: se pasó al final de la fila del consultorio {c['nombre']}.")
+        poner_mensaje("warning", f"↩️ {c['paciente']} se llamará después: pasó al final de la fila del consultorio {c['nombre']}.")
     c["paciente"] = None
     c["llamados"] = 0
+
+
+def no_asistio(i: int):
+    """El paciente no se presentó: queda registrado como NO ATENDIDO para la estadística."""
+    c = st.session_state.consultorios[i]
+    nombre = c["paciente"]
+    if nombre:
+        cerrar_paciente_actual(i, NO_ASISTIO)
+        poner_mensaje("error", f"❌ {nombre} quedó registrado como NO ATENDIDO en el consultorio {c['nombre']}.")
+
+
+def devolver_a_fila(pos: int):
+    """Un paciente marcado como no atendido llegó tarde: vuelve de primero a la fila de su consultorio."""
+    resultados = st.session_state.resultados
+    if 0 <= pos < len(resultados) and resultados[pos]["resultado"] == NO_ASISTIO:
+        r = resultados.pop(pos)
+        i = r["i"] if r["i"] < len(st.session_state.consultorios) else 0
+        fila_de(i).insert(0, r["paciente"])
+        poner_mensaje("success", f"↩️ {r['paciente']} llegó: volvió de primero a la fila del consultorio {r['consultorio']}.")
+
+
+def contar(resultado: str, i: int | None = None) -> int:
+    return sum(1 for r in st.session_state.resultados
+               if r["resultado"] == resultado and (i is None or r["i"] == i))
 
 
 def agregar_paciente():
@@ -571,11 +612,92 @@ def nueva_jornada():
     st.session_state.mensaje = None
 
 
-def historial_csv() -> str:
-    salida = io.StringIO()
-    escritor = csv.DictWriter(salida, fieldnames=["hora", "paciente", "consultorio", "llamado"])
-    escritor.writeheader()
-    escritor.writerows(reversed(st.session_state.historial))
+def tabla_estadisticas() -> list[dict]:
+    """Resumen por consultorio: atendidos, no asistieron, en espera y % de asistencia."""
+    filas = []
+    for i, c in enumerate(st.session_state.consultorios):
+        atendidos = contar(ATENDIDO, i)
+        no_asist = contar(NO_ASISTIO, i)
+        cerrados = atendidos + no_asist
+        filas.append({
+            "Consultorio": c["nombre"],
+            "Atendidos": atendidos,
+            "No asistieron": no_asist,
+            "En consulta": 1 if c["paciente"] else 0,
+            "En espera": len(c["fila"]) if es_por_consultorio() else None,
+            "% asistencia": round(100 * atendidos / cerrados) if cerrados else None,
+        })
+    atendidos, no_asist = contar(ATENDIDO), contar(NO_ASISTIO)
+    cerrados = atendidos + no_asist
+    filas.append({
+        "Consultorio": "TOTAL",
+        "Atendidos": atendidos,
+        "No asistieron": no_asist,
+        "En consulta": sum(1 for c in st.session_state.consultorios if c["paciente"]),
+        "En espera": total_en_espera(),
+        "% asistencia": round(100 * atendidos / cerrados) if cerrados else None,
+    })
+    if not es_por_consultorio():
+        for f in filas[:-1]:
+            f.pop("En espera")
+        filas[-1]["En espera (fila general)"] = filas[-1].pop("En espera")
+    return filas
+
+
+def reporte_excel() -> bytes:
+    """Reporte del día en Excel: resumen, atendidos, no atendidos, en espera y llamados."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    libro = Workbook()
+    negrita = Font(bold=True, color="FFFFFF")
+    fondo = PatternFill("solid", fgColor="1F4E78")
+
+    def hoja(titulo: str, encabezados: list[str], filas: list[list], primera: bool = False):
+        h = libro.active if primera else libro.create_sheet()
+        h.title = titulo
+        h.append(encabezados)
+        for celda in h[1]:
+            celda.font, celda.fill = negrita, fondo
+        for f in filas:
+            h.append(f)
+        for j, enc in enumerate(encabezados, start=1):
+            ancho = max([len(str(enc))] + [len(str(f[j - 1])) for f in filas if j - 1 < len(f)] + [8])
+            h.column_dimensions[get_column_letter(j)].width = min(ancho + 2, 45)
+        h.freeze_panes = "A2"
+        return h
+
+    resumen = tabla_estadisticas()
+    encabezados = list(resumen[0].keys()) if es_por_consultorio() else list(resumen[-1].keys())
+    resumen_hoja = hoja("Resumen", encabezados,
+                        [[f.get(k) for k in encabezados] for f in resumen], primera=True)
+    for celda in resumen_hoja[resumen_hoja.max_row]:
+        celda.font = Font(bold=True)
+
+    resultados = st.session_state.resultados
+    hoja("Atendidos", ["Hora", "Consultorio", "Paciente", "Veces llamado"],
+         [[r["hora"], r["consultorio"], r["paciente"], r["llamados"]]
+          for r in resultados if r["resultado"] == ATENDIDO])
+    hoja("No atendidos", ["Hora", "Consultorio", "Paciente", "Veces llamado"],
+         [[r["hora"], r["consultorio"], r["paciente"], r["llamados"]]
+          for r in resultados if r["resultado"] == NO_ASISTIO])
+
+    espera = []
+    if es_por_consultorio():
+        for c in st.session_state.consultorios:
+            espera += [[c["nombre"], p] for p in c["fila"]]
+    else:
+        espera = [["Fila general", p] for p in st.session_state.fila]
+    espera += [[c["nombre"], f"{c['paciente']} (en consulta)"] for c in st.session_state.consultorios if c["paciente"]]
+    hoja("Sin atender aún", ["Consultorio", "Paciente"], espera)
+
+    hoja("Llamados", ["Hora", "Consultorio", "Paciente", "Llamado #"],
+         [[h["hora"], h["consultorio"], h["paciente"], h["llamado"]]
+          for h in reversed(st.session_state.historial)])
+
+    salida = io.BytesIO()
+    libro.save(salida)
     return salida.getvalue()
 
 
@@ -715,12 +837,12 @@ def pantalla_trabajo():
             lista_con_quitar(0, st.session_state.fila)
 
         st.divider()
-        if st.session_state.historial:
+        if st.session_state.historial or st.session_state.resultados:
             st.download_button(
-                "⬇️ Descargar historial (CSV)",
-                data=historial_csv().encode("utf-8-sig"),
-                file_name=f"llamados_{datetime.now(ZONA_HORARIA):%Y-%m-%d}.csv",
-                mime="text/csv",
+                "⬇️ Descargar estadísticas (Excel)",
+                data=reporte_excel(),
+                file_name=f"estadisticas_llamados_{datetime.now(ZONA_HORARIA):%Y-%m-%d}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         st.button("🔄 Nueva jornada", on_click=nueva_jornada)
 
@@ -728,10 +850,11 @@ def pantalla_trabajo():
     st.title("🏥 Sistema de Llamado")
     mostrar_mensaje()
 
-    m1, m2, m3 = st.columns(3)
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("En espera", total_en_espera())
     m2.metric("En consulta", sum(1 for c in st.session_state.consultorios if c["paciente"]))
-    m3.metric("Atendidos", len(st.session_state.atendidos))
+    m3.metric("✅ Atendidos", contar(ATENDIDO))
+    m4.metric("❌ No atendidos", contar(NO_ASISTIO))
 
     if not es_por_consultorio():
         vacia = not st.session_state.fila and not any(c["paciente"] for c in st.session_state.consultorios)
@@ -763,13 +886,18 @@ def pantalla_trabajo():
                           on_click=llamar_siguiente, args=(i,), disabled=not hay_fila,
                           width="stretch")
                 if c["paciente"]:
-                    b1, b2, b3 = st.columns(3)
+                    b1, b2 = st.columns(2)
                     b1.button("🔁 Repetir", key=f"rep_{i}", on_click=repetir_llamado,
                               args=(i,), width="stretch")
                     b2.button("✅ Atendido", key=f"ok_{i}", on_click=marcar_atendido,
                               args=(i,), width="stretch")
-                    b3.button("↩️ No llegó", key=f"no_{i}", on_click=no_llego,
-                              args=(i,), width="stretch")
+                    b3, b4 = st.columns(2)
+                    b3.button("↩️ Llamar después", key=f"no_{i}", on_click=no_llego,
+                              args=(i,), width="stretch",
+                              help="No se presentó todavía: pasa al final de la fila")
+                    b4.button("❌ No asistió", key=f"na_{i}", on_click=no_asistio,
+                              args=(i,), width="stretch",
+                              help="Queda registrado como NO ATENDIDO para la estadística")
 
                 # Recuadro propio del consultorio: nombre y carga de pacientes
                 titulo = "📋 Cargar pacientes" if es_por_consultorio() else "⚙️ Nombre del consultorio"
@@ -781,6 +909,30 @@ def pantalla_trabajo():
                                   on_change=renombrar_consultorio, args=(i,))
                     if es_por_consultorio():
                         panel_carga(i)
+
+    if st.session_state.resultados:
+        st.divider()
+        st.subheader("📊 Estadísticas del día")
+        tabla = tabla_estadisticas()
+        for f in tabla:
+            if f.get("% asistencia") is not None:
+                f["% asistencia"] = f"{f['% asistencia']} %"
+            for k, v in f.items():
+                if v is None:
+                    f[k] = "—"
+        st.dataframe(tabla, hide_index=True, width="stretch")
+
+        no_atendidos = [(pos, r) for pos, r in enumerate(st.session_state.resultados)
+                        if r["resultado"] == NO_ASISTIO]
+        if no_atendidos:
+            with st.expander(f"❌ Pacientes no atendidos ({len(no_atendidos)})"):
+                for pos, r in reversed(no_atendidos):
+                    col_txt, col_btn = st.columns([4, 1])
+                    col_txt.write(f"**{r['hora']}** — {r['paciente']} · Consultorio {r['consultorio']} "
+                                  f"(llamado {r['llamados']} {'vez' if r['llamados'] == 1 else 'veces'})")
+                    col_btn.button("↩️ Llegó", key=f"volver_{pos}_{r['paciente']}",
+                                   on_click=devolver_a_fila, args=(pos,),
+                                   help="Llegó tarde: volver a ponerlo de primero en la fila")
 
     if st.session_state.historial:
         st.divider()
