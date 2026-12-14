@@ -1,7 +1,9 @@
 import csv
+import hmac
 import html
 import io
 import re
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -19,6 +21,18 @@ st.set_page_config(
 
 ZONA_HORARIA = ZoneInfo("America/Bogota")
 MAX_LLAMADOS = 3  # al tercer llamado se anuncia "Último llamado"
+
+# --- Límites de seguridad (evitan que la app se caiga con datos o archivos exagerados) ---
+MAX_PACIENTES_POR_CARGA = 1000      # nombres por cada carga (pegada o archivo)
+MAX_PACIENTES_EN_FILA = 3000        # pacientes en espera en total
+MAX_LARGO_NOMBRE = 80               # caracteres por nombre
+MAX_LARGO_CONSULTORIO = 30          # caracteres del nombre del consultorio
+MAX_FILAS_EXCEL = 5000              # filas que se leen de un Excel
+MAX_PIXELES_IMAGEN = 40_000_000     # ~40 megapíxeles
+
+# --- Acceso ---
+INTENTOS_MAXIMOS = 5                # intentos fallidos antes de bloquear
+MINUTOS_BLOQUEO = 5
 
 # Palabras que van en minúscula dentro de un nombre (excepto si es la primera)
 PARTICULAS = {
@@ -86,14 +100,14 @@ def normalizar_nombre(texto: str) -> str:
             palabras.append(p)
         else:
             palabras.append("-".join(s[:1].upper() + s[1:] for s in p.split("-")))
-    return " ".join(palabras)
+    return " ".join(palabras)[:MAX_LARGO_NOMBRE].strip()
 
 
 def procesar_lista(texto: str) -> list[str]:
     """Convierte el texto pegado en una lista de nombres limpios."""
-    lineas = re.split(r"[\n;]", texto or "")
-    nombres = [normalizar_nombre(linea) for linea in lineas]
-    return [n for n in nombres if len(n) >= 2]
+    lineas = re.split(r"[\n;]", (texto or "")[:200_000])
+    nombres = [normalizar_nombre(linea) for linea in lineas[:MAX_PACIENTES_POR_CARGA * 3]]
+    return [n for n in nombres if len(n) >= 2][:MAX_PACIENTES_POR_CARGA]
 
 
 # ---------------------------------------------------------------------
@@ -117,6 +131,7 @@ def _texto_celda(valor) -> str:
 
 
 def _decodificar(datos: bytes) -> str:
+    datos = datos[:3_000_000]
     for codificacion in ("utf-8-sig", "cp1252", "latin-1"):
         try:
             return datos.decode(codificacion)
@@ -227,6 +242,7 @@ def _versiones_imagen(datos: bytes):
         pillow_heif.register_heif_opener()
     except ImportError:
         pass
+    Image.MAX_IMAGE_PIXELS = MAX_PIXELES_IMAGEN   # rechaza imágenes gigantes/maliciosas
     imagen = Image.open(io.BytesIO(datos))
     imagen = ImageOps.exif_transpose(imagen)          # enderezar fotos de celular
     imagen = ImageOps.grayscale(imagen.convert("RGB"))
@@ -281,6 +297,8 @@ def mensaje_error_lectura(e: Exception) -> str:
     texto = str(e)
     if "tesseract" in texto.lower() or type(e).__name__ == "TesseractNotFoundError":
         return "el lector de imágenes (Tesseract) no está instalado en este equipo."
+    if type(e).__name__ == "DecompressionBombError" or "decompression bomb" in texto.lower():
+        return "la imagen es demasiado grande; envía una foto de menor resolución."
     if "cannot identify image" in texto.lower():
         return "el formato de la imagen no es compatible; prueba con JPG o PNG."
     return texto
@@ -293,7 +311,7 @@ def leer_archivo_pacientes(nombre_archivo: str, datos: bytes) -> list[str]:
         from openpyxl import load_workbook
         libro = load_workbook(io.BytesIO(datos), read_only=True, data_only=True)
         hoja = libro.worksheets[0]
-        filas = [list(f) for f in hoja.iter_rows(values_only=True)]
+        filas = [list(f)[:50] for f in hoja.iter_rows(max_row=MAX_FILAS_EXCEL, values_only=True)]
         libro.close()
         crudos = nombres_desde_tabla(filas)
     elif extension == "csv":
@@ -321,7 +339,8 @@ def leer_archivo_pacientes(nombre_archivo: str, datos: bytes) -> list[str]:
 
     # Corregir mayúsculas, quitar números, etc. y descartar celdas sin nombre
     nombres = [normalizar_nombre(n) for n in crudos]
-    return [n for n in nombres if len(n) >= 2 and not _es_encabezado(n, PALABRAS_NOMBRE + PALABRAS_APELLIDO)]
+    nombres = [n for n in nombres if len(n) >= 2 and not _es_encabezado(n, PALABRAS_NOMBRE + PALABRAS_APELLIDO)]
+    return nombres[:MAX_PACIENTES_POR_CARGA]
 
 
 def texto_consultorio(nombre: str) -> str:
@@ -412,6 +431,11 @@ def iniciar_jornada():
 
 
 def _agregar_a_fila(i: int, nombres: list[str], origen: str):
+    espacio = MAX_PACIENTES_EN_FILA - total_en_espera()
+    if espacio <= 0:
+        poner_mensaje("error", f"La fila ya tiene el máximo de {MAX_PACIENTES_EN_FILA} pacientes en espera.")
+        return
+    nombres = nombres[:espacio]
     if i < 0:
         st.session_state.fila.extend(nombres)
         donde = "la fila general"
@@ -461,7 +485,8 @@ def cargar_archivo(i: int):
 
 
 def renombrar_consultorio(i: int):
-    nuevo = (st.session_state.get(f"nombre_{i}") or "").strip()
+    nuevo = re.sub(r"[<>`*_#\[\]|\\]", "", (st.session_state.get(f"nombre_{i}") or ""))
+    nuevo = " ".join(nuevo.split())[:MAX_LARGO_CONSULTORIO]
     if nuevo:
         st.session_state.consultorios[i]["nombre"] = nuevo
 
@@ -587,6 +612,9 @@ def agregar_paciente():
     else:
         fila = st.session_state.fila
         donde = "la fila general"
+    if total_en_espera() >= MAX_PACIENTES_EN_FILA:
+        poner_mensaje("error", f"La fila ya tiene el máximo de {MAX_PACIENTES_EN_FILA} pacientes en espera.")
+        return
     if st.session_state.get("nuevo_prioritario"):
         fila.insert(0, nombre)
         poner_mensaje("success", f"➕ {nombre} agregado de PRIMERO en {donde}.")
@@ -605,6 +633,7 @@ def quitar_de_fila(i: int, pos: int):
 
 
 def nueva_jornada():
+    st.session_state.confirmar_nueva_jornada = False
     st.session_state.fase = "configuracion"
     st.session_state.audio = None
     for clave in [k for k in st.session_state.keys() if k.startswith(("nombre_", "carga_"))]:
@@ -702,6 +731,65 @@ def reporte_excel() -> bytes:
 
 
 # =====================================================================
+# Seguridad: clave de acceso
+# =====================================================================
+def clave_configurada() -> str:
+    """La clave se guarda en los «Secrets» de Streamlit (nunca en el código ni en GitHub)."""
+    try:
+        return str(st.secrets.get("clave_acceso", "")).strip()
+    except Exception:  # no hay archivo de secretos
+        return ""
+
+
+def verificar_clave():
+    clave = clave_configurada()
+    ahora_s = time.time()
+    if ahora_s < st.session_state.get("bloqueado_hasta", 0):
+        return
+    escrita = st.session_state.get("clave_escrita", "")
+    st.session_state.clave_escrita = ""
+    if not escrita:
+        return
+    if clave and hmac.compare_digest(escrita.encode(), clave.encode()):
+        st.session_state.autenticado = True
+        st.session_state.intentos_fallidos = 0
+        st.session_state.mensaje = None
+    else:
+        time.sleep(1.5)  # hace muy lento adivinar la clave probando muchas
+        st.session_state.intentos_fallidos = st.session_state.get("intentos_fallidos", 0) + 1
+        if st.session_state.intentos_fallidos >= INTENTOS_MAXIMOS:
+            st.session_state.bloqueado_hasta = ahora_s + MINUTOS_BLOQUEO * 60
+            st.session_state.intentos_fallidos = 0
+
+
+def cerrar_sesion():
+    st.session_state.autenticado = False
+
+
+def boton_cerrar_sesion():
+    if clave_configurada():
+        st.button("🔒 Cerrar sesión", on_click=cerrar_sesion, width="stretch")
+    else:
+        st.warning("🔓 La app no tiene clave de acceso. Configúrala en Streamlit Cloud → "
+                   "Settings → Secrets con:  \n`clave_acceso = \"tu-clave\"`")
+
+
+def pantalla_acceso():
+    st.title("🏥 Sistema de Llamado de Pacientes")
+    st.subheader("🔒 Acceso restringido")
+    restante = st.session_state.get("bloqueado_hasta", 0) - time.time()
+    if restante > 0:
+        st.error(f"Demasiados intentos fallidos. Espera {int(restante // 60) + 1} minuto(s) e intenta de nuevo.")
+        return
+    with st.form("form_acceso"):
+        st.text_input("Clave de acceso", type="password", key="clave_escrita")
+        st.form_submit_button("Entrar", type="primary", on_click=verificar_clave)
+    fallidos = st.session_state.get("intentos_fallidos", 0)
+    if fallidos:
+        st.error(f"Clave incorrecta. Te quedan {INTENTOS_MAXIMOS - fallidos} intento(s).")
+
+
+# =====================================================================
 # Pantallas
 # =====================================================================
 def mostrar_mensaje():
@@ -729,6 +817,9 @@ def pantalla_configuracion():
         )
 
     st.button("▶️ Montar consultorios", type="primary", on_click=iniciar_jornada)
+
+    st.divider()
+    boton_cerrar_sesion()
 
 
 def panel_carga(i: int):
@@ -844,7 +935,13 @@ def pantalla_trabajo():
                 file_name=f"estadisticas_llamados_{datetime.now(ZONA_HORARIA):%Y-%m-%d}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
-        st.button("🔄 Nueva jornada", on_click=nueva_jornada)
+        with st.popover("🔄 Nueva jornada", width="stretch"):
+            st.warning("Se borrarán los pacientes en espera, los llamados y las estadísticas de hoy. "
+                       "Descarga primero el Excel si lo necesitas.")
+            st.checkbox("Sí, quiero borrar todo y empezar de nuevo", key="confirmar_nueva_jornada")
+            st.button("🗑️ Borrar y empezar nueva jornada", on_click=nueva_jornada, type="primary",
+                      disabled=not st.session_state.get("confirmar_nueva_jornada"))
+        boton_cerrar_sesion()
 
     # ---------------- Pantalla principal ----------------
     st.title("🏥 Sistema de Llamado")
@@ -949,7 +1046,9 @@ def pantalla_trabajo():
 
 
 # =====================================================================
-if st.session_state.fase == "configuracion":
+if clave_configurada() and not st.session_state.get("autenticado"):
+    pantalla_acceso()
+elif st.session_state.fase == "configuracion":
     pantalla_configuracion()
 else:
     pantalla_trabajo()

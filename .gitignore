@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+# Nunca subir la clave a GitHub
+.streamlit/secrets.toml

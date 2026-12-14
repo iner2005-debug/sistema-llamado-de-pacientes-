@@ -51,3 +51,19 @@ Nota: GitHub pausa las tareas programadas si el repositorio pasa 60 días sin ca
 
 - En **PC** los consultorios se ven uno al lado del otro (hasta 4 por fila).
 - En **celular** se ven uno debajo del otro.
+
+## Seguridad
+
+- **Clave de acceso:** la app pide una clave antes de entrar. La clave **no está en el código ni en GitHub**; se guarda en Streamlit Cloud:
+  1. Entra a share.streamlit.io → tu app → **⋮ → Settings → Secrets**.
+  2. Escribe (cambiando la clave por la tuya) y guarda:
+     ```toml
+     clave_acceso = "TuClaveSegura2026"
+     ```
+  Si no hay clave configurada, la app funciona sin pedirla y muestra un aviso 🔓.
+- **Bloqueo:** después de 5 claves incorrectas se bloquea el acceso por 5 minutos, y cada intento fallido tarda 1,5 s.
+- **🔒 Cerrar sesión** en el menú lateral. Si se recarga la página también hay que volver a escribir la clave.
+- **Nueva jornada con confirmación:** hay que marcar una casilla antes de borrar los datos del día.
+- **Límites:** archivos de máximo 10 MB, imágenes de máximo ~40 megapíxeles, 1.000 pacientes por carga, 3.000 en espera, nombres de hasta 80 caracteres. Los nombres se limpian de símbolos para que no se pueda inyectar código en la pantalla.
+- **Errores ocultos:** si algo falla, los usuarios no ven detalles técnicos del código.
+- Recomendado: dejar el repositorio de GitHub en **privado** y activar la verificación en dos pasos (2FA) en tu cuenta de GitHub.
