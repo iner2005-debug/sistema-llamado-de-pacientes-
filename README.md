@@ -60,7 +60,7 @@ Nota: GitHub pausa las tareas programadas si el repositorio pasa 60 días sin ca
      ```toml
      clave_acceso = "TuClaveSegura2026"
      ```
-  Si no hay clave configurada, la app funciona sin pedirla y muestra un aviso 🔓.
+  Si no hay clave configurada, la app funciona sin pedirla.
 - **Bloqueo:** después de 5 claves incorrectas se bloquea el acceso por 5 minutos, y cada intento fallido tarda 1,5 s.
 - **🔒 Cerrar sesión** en el menú lateral. Si se recarga la página también hay que volver a escribir la clave.
 - **Nueva jornada con confirmación:** hay que marcar una casilla antes de borrar los datos del día.
