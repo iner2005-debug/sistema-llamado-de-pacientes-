@@ -1,103 +1,390 @@
+import csv
+import html
 import io
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import streamlit as st
 from gtts import gTTS
 
-# --- Configuración de la página ---
+# =====================================================================
+# Configuración general
+# =====================================================================
 st.set_page_config(
-    page_title="Sistema de Llamado de Pacientes", 
-    page_icon="🏥", 
-    layout="centered"
+    page_title="Sistema de Llamado de Pacientes",
+    page_icon="🏥",
+    layout="wide",
 )
 
-# --- Inicialización del Estado de la Sesión ---
-if "patient_queue" not in st.session_state:
-    st.session_state.patient_queue = []
-if "patient_call_count" not in st.session_state:
-    st.session_state.patient_call_count = 0
-if "last_action_msg" not in st.session_state:
-    st.session_state.last_action_msg = ""
-if "audio_bytes" not in st.session_state:
-    st.session_state.audio_bytes = None
+ZONA_HORARIA = ZoneInfo("America/Bogota")
+MAX_LLAMADOS = 3  # al tercer llamado se anuncia "Último llamado"
 
-# --- Función para generar audio en Español Colombiano/Latino ---
-def generate_patient_voice(text):
+# Palabras que van en minúscula dentro de un nombre (excepto si es la primera)
+PARTICULAS = {
+    "de", "del", "la", "las", "los", "y", "e",
+    "da", "das", "do", "dos", "di", "van", "von", "der",
+}
+
+ESTILOS = """
+<style>
+.tarjeta {
+    border-radius: 16px; padding: 18px 14px; margin-bottom: 10px;
+    background: #f1f5f9; border: 3px solid #e2e8f0; text-align: center;
+    min-height: 165px; display: flex; flex-direction: column; justify-content: center;
+}
+.tarjeta.activa { background: #dcfce7; border-color: #16a34a; }
+.tarjeta.ultimo { background: #fee2e2; border-color: #dc2626; }
+.tarjeta .cons {
+    font-size: 1.05rem; font-weight: 700; color: #334155;
+    text-transform: uppercase; letter-spacing: .05em;
+}
+.tarjeta .pac { font-size: 1.9rem; font-weight: 800; color: #0f172a; margin: 8px 0; line-height: 1.15; }
+.tarjeta .libre { font-size: 1.3rem; color: #94a3b8; font-weight: 600; margin: 8px 0; }
+.tarjeta .info { font-size: .95rem; color: #475569; }
+</style>
+"""
+
+
+# =====================================================================
+# Utilidades
+# =====================================================================
+def normalizar_nombre(texto: str) -> str:
+    """Deja el nombre como 'Maria de los Angeles Garcia'.
+
+    - Primera letra de cada palabra en mayúscula y el resto en minúscula
+      (así la voz no deletrea nombres escritos todos en MAYÚSCULAS).
+    - Quita numeración, viñetas, tabulaciones y signos sobrantes.
+    - Deja en minúscula partículas como 'de', 'del', 'la', 'los'.
+    """
+    t = texto.replace("\t", " ")
+    t = re.sub(r"[\d_]", " ", t)              # números (1., 2), documentos...)
+    t = re.sub(r"[^\w\s'\-]", " ", t)         # viñetas, puntos, comas, etc.
+    palabras = []
+    for p in t.split():
+        p = p.lower().strip("-'")
+        if not p:
+            continue
+        if palabras and p in PARTICULAS:
+            palabras.append(p)
+        else:
+            palabras.append("-".join(s[:1].upper() + s[1:] for s in p.split("-")))
+    return " ".join(palabras)
+
+
+def procesar_lista(texto: str) -> list[str]:
+    """Convierte el texto pegado en una lista de nombres limpios."""
+    lineas = re.split(r"[\n;]", texto or "")
+    nombres = [normalizar_nombre(linea) for linea in lineas]
+    return [n for n in nombres if len(n) >= 2]
+
+
+def texto_consultorio(nombre: str) -> str:
+    nombre = nombre.strip()
+    return f"consultorio número {nombre}" if nombre.isdigit() else f"consultorio {nombre}"
+
+
+def generar_voz(texto: str):
+    """Genera el audio MP3 con acento colombiano. Devuelve bytes o None."""
     try:
-        tts = gTTS(text=text, lang='es', tld='com.co')
+        tts = gTTS(text=texto, lang="es", tld="com.co")
         fp = io.BytesIO()
         tts.write_to_fp(fp)
-        fp.seek(0)
-        return fp.read()
-    except Exception as e:
-        st.error(f"Error generando audio: {e}")
+        return fp.getvalue()
+    except Exception as e:  # sin internet, servicio caído, etc.
+        poner_mensaje("error", f"No se pudo generar la voz (¿hay internet?): {e}")
         return None
 
-# --- Interfaz de Usuario ---
-st.title("🏥 Sistema de Llamado")
 
-# Panel lateral de configuración
-with st.sidebar:
-    st.header("⚙️ Configuración")
-    office_number = st.text_input("Consultorio Nº:", value="2")
-    patient_list_raw = st.text_area(
-        "Lista de Pacientes:",
-        placeholder="Maria Garcia\nJuan Perez\nAna Lopez",
-        height=200
+def poner_mensaje(tipo: str, texto: str):
+    st.session_state.mensaje = (tipo, texto)
+
+
+def ahora() -> str:
+    return datetime.now(ZONA_HORARIA).strftime("%H:%M:%S")
+
+
+# =====================================================================
+# Estado de la sesión
+# =====================================================================
+VALORES_INICIALES = {
+    "fase": "configuracion",   # "configuracion" o "trabajo"
+    "consultorios": [],        # [{"nombre": "1", "paciente": None, "llamados": 0}]
+    "fila": [],                # pacientes en espera
+    "atendidos": [],
+    "historial": [],           # registro de cada llamado
+    "mensaje": None,
+    "audio": None,
+    "audio_contador": 0,
+    "ultimo_consultorio": None,
+}
+for clave, valor in VALORES_INICIALES.items():
+    if clave not in st.session_state:
+        st.session_state[clave] = valor if not isinstance(valor, list) else list(valor)
+
+
+# =====================================================================
+# Acciones (se ejecutan ANTES de dibujar la pantalla, así nada sale atrasado)
+# =====================================================================
+def iniciar_jornada():
+    n = int(st.session_state.cfg_n)
+    nombres_cons = [
+        (st.session_state.get(f"cfg_cons_{i}") or str(i + 1)).strip() for i in range(n)
+    ]
+    pacientes = procesar_lista(st.session_state.get("cfg_lista", ""))
+    st.session_state.consultorios = [
+        {"nombre": nombre, "paciente": None, "llamados": 0} for nombre in nombres_cons
+    ]
+    st.session_state.fila = pacientes
+    st.session_state.atendidos = []
+    st.session_state.historial = []
+    st.session_state.audio = None
+    st.session_state.ultimo_consultorio = None
+    st.session_state.fase = "trabajo"
+    if pacientes:
+        poner_mensaje("success", f"Jornada iniciada: {n} consultorio(s) y {len(pacientes)} paciente(s) en fila.")
+    else:
+        poner_mensaje("info", f"Jornada iniciada con {n} consultorio(s). Agrega pacientes desde el menú lateral.")
+
+
+def anunciar(i: int):
+    c = st.session_state.consultorios[i]
+    destino = texto_consultorio(c["nombre"])
+    if c["llamados"] >= MAX_LLAMADOS:
+        frase = f"Último llamado. Paciente {c['paciente']}, por favor acérquese al {destino}."
+    else:
+        frase = f"Paciente {c['paciente']}, por favor acérquese al {destino}."
+
+    audio = generar_voz(frase)
+    if audio:
+        # Un contador distinto en cada llamado obliga al navegador a reproducir
+        # de nuevo aunque la frase sea idéntica (bytes extra al final del MP3
+        # son ignorados por el reproductor).
+        st.session_state.audio_contador += 1
+        st.session_state.audio = audio + b"\x00" * st.session_state.audio_contador
+        poner_mensaje("info", f"📢 {c['paciente']} → Consultorio {c['nombre']} (llamado #{c['llamados']})")
+
+    st.session_state.ultimo_consultorio = i
+    st.session_state.historial.insert(0, {
+        "hora": ahora(),
+        "paciente": c["paciente"],
+        "consultorio": c["nombre"],
+        "llamado": c["llamados"],
+    })
+
+
+def cerrar_paciente_actual(i: int):
+    c = st.session_state.consultorios[i]
+    if c["paciente"]:
+        st.session_state.atendidos.append(c["paciente"])
+    c["paciente"] = None
+    c["llamados"] = 0
+
+
+def llamar_siguiente(i: int):
+    cerrar_paciente_actual(i)
+    if not st.session_state.fila:
+        poner_mensaje("warning", "No quedan pacientes en la fila.")
+        return
+    c = st.session_state.consultorios[i]
+    c["paciente"] = st.session_state.fila.pop(0)
+    c["llamados"] = 1
+    anunciar(i)
+
+
+def repetir_llamado(i: int):
+    c = st.session_state.consultorios[i]
+    if c["paciente"]:
+        c["llamados"] += 1
+        anunciar(i)
+
+
+def marcar_atendido(i: int):
+    nombre = st.session_state.consultorios[i]["paciente"]
+    cerrar_paciente_actual(i)
+    poner_mensaje("success", f"✅ {nombre} atendido en consultorio {st.session_state.consultorios[i]['nombre']}.")
+
+
+def no_llego(i: int):
+    c = st.session_state.consultorios[i]
+    if c["paciente"]:
+        st.session_state.fila.append(c["paciente"])
+        poner_mensaje("warning", f"↩️ {c['paciente']} no se presentó: se pasó al final de la fila.")
+    c["paciente"] = None
+    c["llamados"] = 0
+
+
+def agregar_paciente():
+    nombre = normalizar_nombre(st.session_state.get("nuevo_paciente", ""))
+    if len(nombre) < 2:
+        poner_mensaje("warning", "Escribe un nombre válido.")
+        return
+    if st.session_state.get("nuevo_prioritario"):
+        st.session_state.fila.insert(0, nombre)
+        poner_mensaje("success", f"➕ {nombre} agregado de PRIMERO en la fila.")
+    else:
+        st.session_state.fila.append(nombre)
+        poner_mensaje("success", f"➕ {nombre} agregado al final de la fila.")
+    st.session_state.nuevo_paciente = ""
+    st.session_state.nuevo_prioritario = False
+
+
+def quitar_de_fila(pos: int):
+    if 0 <= pos < len(st.session_state.fila):
+        nombre = st.session_state.fila.pop(pos)
+        poner_mensaje("info", f"🗑️ {nombre} se quitó de la fila.")
+
+
+def nueva_jornada():
+    st.session_state.fase = "configuracion"
+    st.session_state.audio = None
+    st.session_state.mensaje = None
+
+
+def historial_csv() -> str:
+    salida = io.StringIO()
+    escritor = csv.DictWriter(salida, fieldnames=["hora", "paciente", "consultorio", "llamado"])
+    escritor.writeheader()
+    escritor.writerows(reversed(st.session_state.historial))
+    return salida.getvalue()
+
+
+# =====================================================================
+# Pantallas
+# =====================================================================
+def mostrar_mensaje():
+    if st.session_state.mensaje:
+        tipo, texto = st.session_state.mensaje
+        getattr(st, tipo)(texto)
+
+
+def pantalla_configuracion():
+    st.title("🏥 Sistema de Llamado de Pacientes")
+    st.subheader("Configurar la jornada")
+
+    st.number_input(
+        "¿Con cuántos consultorios vamos a trabajar?",
+        min_value=1, max_value=12, value=2, step=1, key="cfg_n",
     )
-    
-    if st.button("📥 Cargar Pacientes e Iniciar", type="primary", use_container_width=True):
-        names = [line.strip() for line in patient_list_raw.split('\n') if line.strip()]
-        if names:
-            st.session_state.patient_queue = names
-            st.session_state.patient_call_count = 0
-            st.session_state.audio_bytes = None
-            st.session_state.last_action_msg = f"✅ Lista cargada ({len(names)} pacientes)."
+    n = int(st.session_state.cfg_n)
+
+    with st.expander("Número o nombre de cada consultorio (opcional)"):
+        columnas = st.columns(min(n, 4))
+        for i in range(n):
+            columnas[i % len(columnas)].text_input(
+                f"Consultorio {i + 1}", value=str(i + 1), key=f"cfg_cons_{i}"
+            )
+
+    st.text_area(
+        "Pega la lista general de pacientes (uno por línea):",
+        placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
+        height=220,
+        key="cfg_lista",
+    )
+
+    pacientes = procesar_lista(st.session_state.get("cfg_lista", ""))
+    if pacientes:
+        st.caption(f"Así se mostrarán y leerán ({len(pacientes)} pacientes):")
+        st.write(", ".join(pacientes[:15]) + (" …" if len(pacientes) > 15 else ""))
+
+    st.button("▶️ Iniciar jornada", type="primary", on_click=iniciar_jornada)
+
+
+def tarjeta_consultorio(c: dict, resaltar: bool) -> str:
+    nombre_cons = html.escape(c["nombre"])
+    if c["paciente"]:
+        clase = "ultimo" if c["llamados"] >= MAX_LLAMADOS else ("activa" if resaltar else "")
+        etiqueta = "ÚLTIMO LLAMADO" if c["llamados"] >= MAX_LLAMADOS else f"Llamado {c['llamados']} de {MAX_LLAMADOS}"
+        cuerpo = (
+            f'<div class="pac">{html.escape(c["paciente"])}</div>'
+            f'<div class="info">{etiqueta}</div>'
+        )
+    else:
+        clase = ""
+        cuerpo = '<div class="libre">Disponible</div>'
+    return f'<div class="tarjeta {clase}"><div class="cons">Consultorio {nombre_cons}</div>{cuerpo}</div>'
+
+
+def pantalla_trabajo():
+    st.markdown(ESTILOS, unsafe_allow_html=True)
+
+    # ---------------- Menú lateral ----------------
+    with st.sidebar:
+        st.header("➕ Agregar paciente")
+        st.text_input("Nombre del paciente", key="nuevo_paciente", placeholder="Ej: CARLOS RAMIREZ")
+        st.checkbox("Prioritario (ponerlo de primero)", key="nuevo_prioritario")
+        st.button("Agregar a la fila", on_click=agregar_paciente, type="primary")
+
+        st.divider()
+        st.header(f"🧾 Fila de espera ({len(st.session_state.fila)})")
+        if st.session_state.fila:
+            for pos, nombre in enumerate(st.session_state.fila):
+                col_nombre, col_btn = st.columns([5, 1])
+                col_nombre.write(f"{pos + 1}. {nombre}")
+                col_btn.button("✖", key=f"quitar_{pos}_{nombre}", on_click=quitar_de_fila,
+                               args=(pos,), help="Quitar de la fila")
         else:
-            st.session_state.patient_queue = []
-            st.session_state.last_action_msg = "⚠️ Por favor, ingresa al menos un paciente."
+            st.caption("La fila está vacía.")
 
-# Mensajes de notificación
-if st.session_state.last_action_msg:
-    st.info(st.session_state.last_action_msg)
+        st.divider()
+        if st.session_state.historial:
+            st.download_button(
+                "⬇️ Descargar historial (CSV)",
+                data=historial_csv().encode("utf-8-sig"),
+                file_name=f"llamados_{datetime.now(ZONA_HORARIA):%Y-%m-%d}.csv",
+                mime="text/csv",
+            )
+        st.button("🔄 Nueva jornada", on_click=nueva_jornada)
 
-# Contenido principal
-if st.session_state.patient_queue:
-    current_patient = st.session_state.patient_queue[0]
-    
-    st.markdown("### 👤 Paciente en Turno")
-    st.markdown(f"# **{current_patient}**")
-    
-    call_num_display = st.session_state.patient_call_count
-    st.caption(f"Veces llamado: **{call_num_display}** | Restantes en fila: **{len(st.session_state.patient_queue)}**")
+    # ---------------- Pantalla principal ----------------
+    st.title("🏥 Sistema de Llamado")
+    mostrar_mensaje()
 
-    # Botón 1: Llamar Paciente
-    if st.button("📢 Llamar Paciente Actual", type="primary", use_container_width=True):
-        st.session_state.patient_call_count += 1
-        
-        if st.session_state.patient_call_count >= 3:
-            phrase = f"Último llamado. Paciente {current_patient}, por favor acérquese al consultorio número {office_number}."
-            tag = " (ÚLTIMO LLAMADO)"
-        else:
-            phrase = f"Paciente {current_patient}, por favor acérquese al consultorio número {office_number}."
-            tag = ""
-            
-        st.session_state.audio_bytes = generate_patient_voice(phrase)
-        st.session_state.last_action_msg = f"Llamando a {current_patient}{tag} - Llamado #{st.session_state.patient_call_count}"
+    m1, m2, m3 = st.columns(3)
+    m1.metric("En espera", len(st.session_state.fila))
+    m2.metric("En consulta", sum(1 for c in st.session_state.consultorios if c["paciente"]))
+    m3.metric("Atendidos", len(st.session_state.atendidos))
 
-    # Botón 2: Siguiente Paciente
-    if st.button("➡️ Siguiente Paciente en Fila", type="secondary", use_container_width=True):
-        completed_patient = st.session_state.patient_queue.pop(0)
-        st.session_state.patient_call_count = 0
-        st.session_state.audio_bytes = None
-        
-        if st.session_state.patient_queue:
-            st.session_state.last_action_msg = f"Atendido: {completed_patient}. Siguiente: {st.session_state.patient_queue[0]}"
-        else:
-            st.session_state.last_action_msg = "🎉 Todos los pacientes han sido llamados."
-        st.rerun()
+    consultorios = st.session_state.consultorios
+    por_fila = min(len(consultorios), 3)
+    for inicio in range(0, len(consultorios), por_fila):
+        columnas = st.columns(por_fila)
+        for j, i in enumerate(range(inicio, min(inicio + por_fila, len(consultorios)))):
+            c = consultorios[i]
+            with columnas[j]:
+                st.markdown(
+                    tarjeta_consultorio(c, resaltar=(i == st.session_state.ultimo_consultorio)),
+                    unsafe_allow_html=True,
+                )
+                hay_fila = bool(st.session_state.fila)
+                st.button("📢 Llamar siguiente", key=f"sig_{i}", type="primary",
+                          on_click=llamar_siguiente, args=(i,), disabled=not hay_fila,
+                          width="stretch")
+                if c["paciente"]:
+                    b1, b2, b3 = st.columns(3)
+                    b1.button("🔁 Repetir", key=f"rep_{i}", on_click=repetir_llamado,
+                              args=(i,), width="stretch")
+                    b2.button("✅ Atendido", key=f"ok_{i}", on_click=marcar_atendido,
+                              args=(i,), width="stretch")
+                    b3.button("↩️ No llegó", key=f"no_{i}", on_click=no_llego,
+                              args=(i,), width="stretch")
 
-    # Reproducción de audio estable
-    if st.session_state.audio_bytes:
-        st.audio(st.session_state.audio_bytes, format="audio/mp3", autoplay=True)
+    if st.session_state.historial:
+        st.divider()
+        st.subheader("🕒 Últimos llamados")
+        for h in st.session_state.historial[:6]:
+            st.write(f"**{h['hora']}** — {h['paciente']} → Consultorio {h['consultorio']} (llamado #{h['llamado']})")
 
+    # El audio se reproduce UNA sola vez y se descarta, así no se repite
+    # cuando la página se recarga por otro motivo.
+    audio = st.session_state.audio
+    st.session_state.audio = None
+    if audio:
+        st.audio(audio, format="audio/mp3", autoplay=True)
+
+
+# =====================================================================
+if st.session_state.fase == "configuracion":
+    pantalla_configuracion()
 else:
-    st.warning("No hay pacientes en la cola. Carga una lista desde el menú lateral para iniciar.")
+    pantalla_trabajo()
