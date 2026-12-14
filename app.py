@@ -96,6 +96,123 @@ def procesar_lista(texto: str) -> list[str]:
     return [n for n in nombres if len(n) >= 2]
 
 
+# ---------------------------------------------------------------------
+# Lectura de archivos adjuntos (Excel, CSV o texto)
+# ---------------------------------------------------------------------
+TIPOS_ARCHIVO = ["xlsx", "xlsm", "csv", "txt"]
+PALABRAS_NOMBRE = ("nombre", "paciente", "usuario")
+PALABRAS_APELLIDO = ("apellido",)
+# Columnas que pueden decir "nombre" o "paciente" pero NO son el nombre del paciente
+PALABRAS_EXCLUIR = {
+    "documento", "doc", "cedula", "cédula", "identificacion", "identificación", "id", "no", "nro",
+    "numero", "número", "tipo", "eps", "entidad", "fecha", "hora", "telefono", "teléfono",
+    "celular", "edad", "sexo", "genero", "género", "direccion", "dirección", "correo", "email",
+    "medico", "médico", "doctor", "profesional", "especialidad", "acompañante", "responsable",
+}
+
+
+def _texto_celda(valor) -> str:
+    return "" if valor is None else str(valor).strip()
+
+
+def _decodificar(datos: bytes) -> str:
+    for codificacion in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return datos.decode(codificacion)
+        except UnicodeDecodeError:
+            continue
+    return datos.decode("utf-8", errors="ignore")
+
+
+def _parece_nombre(texto: str) -> bool:
+    """Verdadero si la celda parece un nombre de persona (2 o más palabras con letras)."""
+    letras = sum(ch.isalpha() for ch in texto)
+    digitos = sum(ch.isdigit() for ch in texto)
+    return letras >= 4 and digitos <= 2 and len(texto.split()) >= 2
+
+
+def _es_encabezado(celda: str, palabras) -> bool:
+    c = celda.lower()
+    return any(p in c for p in palabras)
+
+
+def _es_columna_excluida(celda: str) -> bool:
+    return any(t in PALABRAS_EXCLUIR for t in re.findall(r"\w+", celda.lower()))
+
+
+def nombres_desde_tabla(filas: list[list[str]]) -> list[str]:
+    """Saca los nombres de una tabla (filas de Excel o CSV).
+
+    - Si hay una fila de títulos con 'Nombre', 'Paciente' o 'Apellido', usa esas columnas
+      (y junta Nombres + Apellidos si vienen separados).
+    - Si no hay títulos, escoge la columna que más parece tener nombres de personas.
+    """
+    filas = [[_texto_celda(c) for c in f] for f in filas if any(_texto_celda(c) for c in f)]
+    if not filas:
+        return []
+
+    # 1) Buscar fila de títulos en las primeras 10 filas
+    for pos, fila in enumerate(filas[:10]):
+        col_nombre = [j for j, c in enumerate(fila)
+                      if _es_encabezado(c, PALABRAS_NOMBRE) and not _es_columna_excluida(c)]
+        col_apellido = [j for j, c in enumerate(fila)
+                        if _es_encabezado(c, PALABRAS_APELLIDO) and not _es_columna_excluida(c)]
+        if col_nombre or col_apellido:
+            columnas = col_nombre + [j for j in col_apellido if j not in col_nombre]
+            resultado = []
+            for f in filas[pos + 1:]:
+                partes = [f[j] for j in columnas if j < len(f) and f[j]]
+                if partes:
+                    resultado.append(" ".join(partes))
+            return resultado
+
+    # 2) Sin títulos: la columna con más celdas que parecen nombres
+    ancho = max(len(f) for f in filas)
+    puntajes = [sum(1 for f in filas if j < len(f) and _parece_nombre(f[j])) for j in range(ancho)]
+    mejor = max(range(ancho), key=lambda j: puntajes[j])
+    if puntajes[mejor] == 0:
+        # Ninguna celda con dos palabras: tomar la columna con más texto
+        mejor = max(range(ancho), key=lambda j: sum(1 for f in filas if j < len(f)
+                                                     and sum(ch.isalpha() for ch in f[j]) >= 3))
+    return [f[mejor] for f in filas if mejor < len(f) and f[mejor]]
+
+
+def leer_archivo_pacientes(nombre_archivo: str, datos: bytes) -> list[str]:
+    """Devuelve la lista de nombres (ya corregidos) de un archivo adjunto."""
+    extension = nombre_archivo.lower().rsplit(".", 1)[-1]
+    if extension in ("xlsx", "xlsm"):
+        from openpyxl import load_workbook
+        libro = load_workbook(io.BytesIO(datos), read_only=True, data_only=True)
+        hoja = libro.worksheets[0]
+        filas = [list(f) for f in hoja.iter_rows(values_only=True)]
+        libro.close()
+        crudos = nombres_desde_tabla(filas)
+    elif extension == "csv":
+        texto = _decodificar(datos)
+        try:
+            dialecto = csv.Sniffer().sniff(texto[:4096], delimiters=";,\t|")
+        except csv.Error:
+            class dialecto(csv.excel):
+                delimiter = ";" if texto.count(";") > texto.count(",") else ","
+        crudos = nombres_desde_tabla(list(csv.reader(io.StringIO(texto), dialecto)))
+    elif extension == "txt":
+        texto = _decodificar(datos)
+        if "\t" in texto or ";" in texto:
+            # Probablemente copiado de Excel: tratarlo como tabla
+            separador = "\t" if "\t" in texto else ";"
+            crudos = nombres_desde_tabla([linea.split(separador) for linea in texto.splitlines()])
+        else:
+            crudos = texto.splitlines()
+    elif extension == "xls":
+        raise ValueError("el formato .xls antiguo no es compatible; en Excel usa «Guardar como» → .xlsx")
+    else:
+        raise ValueError("usa un archivo de Excel (.xlsx), .csv o .txt")
+
+    # Corregir mayúsculas, quitar números, etc. y descartar celdas sin nombre
+    nombres = [normalizar_nombre(n) for n in crudos]
+    return [n for n in nombres if len(n) >= 2 and not _es_encabezado(n, PALABRAS_NOMBRE + PALABRAS_APELLIDO)]
+
+
 def texto_consultorio(nombre: str) -> str:
     nombre = nombre.strip()
     return f"consultorio número {nombre}" if nombre.isdigit() else f"consultorio {nombre}"
@@ -138,10 +255,11 @@ VALORES_INICIALES = {
     "audio": None,
     "audio_contador": 0,
     "ultimo_consultorio": None,
+    "version_archivo": {},     # para limpiar el selector de archivo después de cargar
 }
 for clave, valor in VALORES_INICIALES.items():
     if clave not in st.session_state:
-        st.session_state[clave] = valor if not isinstance(valor, list) else list(valor)
+        st.session_state[clave] = type(valor)(valor) if isinstance(valor, (list, dict)) else valor
 
 
 # =====================================================================
@@ -182,6 +300,16 @@ def iniciar_jornada():
         poner_mensaje("info", f"Se montaron {n} consultorio(s). Carga la lista general en «📋 Cargar pacientes a la fila general».")
 
 
+def _agregar_a_fila(i: int, nombres: list[str], origen: str):
+    if i < 0:
+        st.session_state.fila.extend(nombres)
+        donde = "la fila general"
+    else:
+        st.session_state.consultorios[i]["fila"].extend(nombres)
+        donde = f"el consultorio {st.session_state.consultorios[i]['nombre']}"
+    poner_mensaje("success", f"📋 {len(nombres)} paciente(s) cargados {origen} en {donde}.")
+
+
 def cargar_pacientes(i: int):
     """Carga la lista pegada en el recuadro del consultorio i (o en la fila general si i == -1)."""
     clave = "carga_general" if i < 0 else f"carga_{i}"
@@ -189,14 +317,32 @@ def cargar_pacientes(i: int):
     if not nombres:
         poner_mensaje("warning", "Pega al menos un nombre para cargar.")
         return
-    if i < 0:
-        st.session_state.fila.extend(nombres)
-        donde = "la fila general"
-    else:
-        st.session_state.consultorios[i]["fila"].extend(nombres)
-        donde = f"el consultorio {st.session_state.consultorios[i]['nombre']}"
+    _agregar_a_fila(i, nombres, "desde la lista pegada")
     st.session_state[clave] = ""
-    poner_mensaje("success", f"📋 {len(nombres)} paciente(s) cargados en {donde}.")
+
+
+def clave_archivo(i: int) -> str:
+    # La versión cambia después de cada carga para dejar vacío el selector de archivo.
+    version = st.session_state.version_archivo.get(i, 0)
+    return f"archivo_{'general' if i < 0 else i}_{version}"
+
+
+def cargar_archivo(i: int):
+    """Carga los pacientes del archivo adjunto en el consultorio i (o en la fila general si i == -1)."""
+    archivo = st.session_state.get(clave_archivo(i))
+    if archivo is None:
+        poner_mensaje("warning", "Primero adjunta un archivo.")
+        return
+    try:
+        nombres = leer_archivo_pacientes(archivo.name, archivo.getvalue())
+    except Exception as e:
+        poner_mensaje("error", f"No se pudo leer «{archivo.name}»: {e}")
+        return
+    if not nombres:
+        poner_mensaje("warning", f"No se encontraron nombres de pacientes en «{archivo.name}».")
+        return
+    _agregar_a_fila(i, nombres, f"desde «{archivo.name}»")
+    st.session_state.version_archivo[i] = st.session_state.version_archivo.get(i, 0) + 1
 
 
 def renombrar_consultorio(i: int):
@@ -348,6 +494,48 @@ def pantalla_configuracion():
     st.button("▶️ Montar consultorios", type="primary", on_click=iniciar_jornada)
 
 
+def panel_carga(i: int):
+    """Recuadro para cargar pacientes: pegando la lista o adjuntando un archivo.
+
+    i es el número del consultorio, o -1 para la fila general.
+    """
+    destino = "la fila general" if i < 0 else "este consultorio"
+    sufijo = "general" if i < 0 else str(i)
+    pestaña_pegar, pestaña_adjuntar = st.tabs(["✍️ Pegar lista", "📎 Adjuntar archivo"])
+
+    with pestaña_pegar:
+        st.text_area(
+            "Pacientes (uno por línea)",
+            placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
+            height=150,
+            key="carga_general" if i < 0 else f"carga_{i}",
+        )
+        st.button(f"📥 Cargar a {destino}", key=f"btn_carga_{sufijo}",
+                  on_click=cargar_pacientes, args=(i,), width="stretch")
+
+    with pestaña_adjuntar:
+        archivo = st.file_uploader(
+            "Excel (.xlsx), CSV o texto (.txt)",
+            type=TIPOS_ARCHIVO,
+            key=clave_archivo(i),
+            help="Si el archivo tiene una columna llamada «Nombre», «Paciente» o «Apellidos» se usa esa. "
+                 "Si no, se detecta sola la columna con los nombres.",
+        )
+        if archivo is not None:
+            try:
+                vista = leer_archivo_pacientes(archivo.name, archivo.getvalue())
+            except Exception as e:
+                st.error(f"No se pudo leer el archivo: {e}")
+                vista = None
+            if vista:
+                st.caption(f"Se encontraron **{len(vista)}** paciente(s): " + ", ".join(vista[:5])
+                           + (" …" if len(vista) > 5 else ""))
+                st.button(f"📥 Cargar archivo a {destino}", key=f"btn_archivo_{sufijo}",
+                          on_click=cargar_archivo, args=(i,), type="primary", width="stretch")
+            elif vista is not None:
+                st.warning("No se encontraron nombres de pacientes en este archivo.")
+
+
 def tarjeta_consultorio(c: dict, resaltar: bool, en_espera: int | None) -> str:
     nombre_cons = html.escape(c["nombre"])
     faltan = f'<div class="info">En espera: {en_espera}</div>' if en_espera is not None else ""
@@ -423,13 +611,7 @@ def pantalla_trabajo():
     if not es_por_consultorio():
         vacia = not st.session_state.fila and not any(c["paciente"] for c in st.session_state.consultorios)
         with st.expander("📋 Cargar pacientes a la fila general", expanded=vacia):
-            st.text_area(
-                "Pacientes (uno por línea)",
-                placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
-                height=180,
-                key="carga_general",
-            )
-            st.button("📥 Cargar a la fila general", on_click=cargar_pacientes, args=(-1,))
+            panel_carga(-1)
 
     consultorios = st.session_state.consultorios
     # En PC los consultorios van uno al lado del otro (horizontal): hasta 4 por
@@ -473,14 +655,7 @@ def pantalla_trabajo():
                     st.text_input("Número o nombre del consultorio", key=f"nombre_{i}",
                                   on_change=renombrar_consultorio, args=(i,))
                     if es_por_consultorio():
-                        st.text_area(
-                            "Pacientes (uno por línea)",
-                            placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
-                            height=150,
-                            key=f"carga_{i}",
-                        )
-                        st.button("📥 Cargar a este consultorio", key=f"btn_carga_{i}",
-                                  on_click=cargar_pacientes, args=(i,), width="stretch")
+                        panel_carga(i)
 
     if st.session_state.historial:
         st.divider()
