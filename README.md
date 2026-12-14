@@ -8,6 +8,7 @@ Aplicación en Streamlit para llamar pacientes por voz (español de Colombia) a 
 - Cada consultorio tiene su recuadro **📋 Cargar pacientes** para ponerle número o nombre y cargar su lista de dos formas:
   - **✍️ Pegar lista:** un paciente por línea.
   - **📎 Adjuntar archivo:** Excel (.xlsx), CSV o texto (.txt). Si el archivo tiene una columna «Nombre», «Paciente» o «Apellidos» se usa esa (y se juntan nombres y apellidos si vienen separados); si no, se detecta sola la columna de nombres. Antes de cargar muestra cuántos pacientes encontró.
+  - **📷 Foto o captura de la lista** (JPG, PNG, WEBP, HEIC del iPhone, etc.): la app lee los nombres de la imagen (OCR con Tesseract), quita horas, cédulas, siglas y EPS, y los muestra en un cuadro para **revisarlos y corregirlos antes de cargar**. Funciona mejor con fotos nítidas, derechas y con buena luz, o con capturas de pantalla.
   - Se pueden cargar más pacientes en cualquier momento.
 - En *Opciones avanzadas* se puede escoger **Fila general compartida**: una sola lista y el consultorio que se desocupe llama al siguiente.
 - Los nombres se **corrigen automáticamente**: primera letra en mayúscula y el resto en minúscula (`MARIA DE LOS ANGELES` → `Maria de los Angeles`). Así la voz no deletrea. También se quitan números, viñetas y signos sobrantes.
@@ -17,6 +18,8 @@ Aplicación en Streamlit para llamar pacientes por voz (español de Colombia) a 
 - Muestra los últimos llamados y permite **descargar el historial del día** en CSV (se abre en Excel).
 
 ## Cómo ejecutarla
+
+Para leer fotos se necesita Tesseract OCR con español. En Streamlit Cloud se instala solo gracias al archivo `packages.txt`. En un PC con Windows se instala desde https://github.com/UB-Mannheim/tesseract/wiki (marcando el idioma «Spanish»).
 
 ```bash
 pip install -r requirements.txt
