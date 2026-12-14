@@ -767,11 +767,9 @@ def cerrar_sesion():
 
 
 def boton_cerrar_sesion():
+    # Solo aparece si hay una clave configurada en los Secrets de Streamlit
     if clave_configurada():
         st.button("🔒 Cerrar sesión", on_click=cerrar_sesion, width="stretch")
-    else:
-        st.warning("🔓 La app no tiene clave de acceso. Configúrala en Streamlit Cloud → "
-                   "Settings → Secrets con:  \n`clave_acceso = \"tu-clave\"`")
 
 
 def pantalla_acceso():
