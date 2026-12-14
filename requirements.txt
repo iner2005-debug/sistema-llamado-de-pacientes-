@@ -1,2 +1,2 @@
-streamlit
-gTTS
+streamlit>=1.50
+gTTS>=2.5
