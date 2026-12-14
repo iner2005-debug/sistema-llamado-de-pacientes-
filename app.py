@@ -99,7 +99,8 @@ def procesar_lista(texto: str) -> list[str]:
 # ---------------------------------------------------------------------
 # Lectura de archivos adjuntos (Excel, CSV o texto)
 # ---------------------------------------------------------------------
-TIPOS_ARCHIVO = ["xlsx", "xlsm", "csv", "txt"]
+TIPOS_IMAGEN = ["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "heic", "heif"]
+TIPOS_ARCHIVO = ["xlsx", "xlsm", "csv", "txt"] + TIPOS_IMAGEN
 PALABRAS_NOMBRE = ("nombre", "paciente", "usuario")
 PALABRAS_APELLIDO = ("apellido",)
 # Columnas que pueden decir "nombre" o "paciente" pero NO son el nombre del paciente
@@ -177,6 +178,114 @@ def nombres_desde_tabla(filas: list[list[str]]) -> list[str]:
     return [f[mejor] for f in filas if mejor < len(f) and f[mejor]]
 
 
+# ---------------------------------------------------------------------
+# Lectura de imágenes (fotos o capturas de una lista) con OCR
+# ---------------------------------------------------------------------
+# Siglas y palabras que suelen aparecer en las listas pero no son parte del nombre
+RUIDO_OCR = {
+    "cc", "ti", "tl", "ce", "rc", "pa", "ms", "as", "pe", "nuip", "cn",
+    "eps", "sura", "sanitas", "compensar", "famisanar", "salud", "total", "nueva", "coosalud",
+    "mutual", "ser", "savia", "emssanar", "asmet", "capresoca", "cajacopi", "comfenalco",
+    "dr", "dra", "am", "pm", "hora", "fecha", "cita", "control", "primera", "vez",
+    "consulta", "externa", "medicina", "general", "agenda", "paciente", "pacientes",
+    "nombre", "nombres", "apellido", "apellidos", "documento", "doc", "no", "nro", "edad",
+}
+
+
+def es_imagen(nombre_archivo: str) -> bool:
+    return nombre_archivo.lower().rsplit(".", 1)[-1] in TIPOS_IMAGEN
+
+
+def _umbral_otsu(imagen) -> int:
+    """Calcula el mejor punto de corte entre texto y fondo (método de Otsu)."""
+    hist = imagen.histogram()
+    total = sum(hist)
+    suma_total = sum(i * h for i, h in enumerate(hist))
+    suma_fondo = peso_fondo = 0
+    mejor, umbral = 0.0, 128
+    for t in range(256):
+        peso_fondo += hist[t]
+        if peso_fondo == 0:
+            continue
+        peso_texto = total - peso_fondo
+        if peso_texto == 0:
+            break
+        suma_fondo += t * hist[t]
+        media_fondo = suma_fondo / peso_fondo
+        media_texto = (suma_total - suma_fondo) / peso_texto
+        varianza = peso_fondo * peso_texto * (media_fondo - media_texto) ** 2
+        if varianza > mejor:
+            mejor, umbral = varianza, t
+    return umbral
+
+
+def _versiones_imagen(datos: bytes):
+    """Prepara la foto de varias formas; se usa la que mejor se lea."""
+    from PIL import Image, ImageFilter, ImageOps
+    try:  # fotos de iPhone (.heic)
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    imagen = Image.open(io.BytesIO(datos))
+    imagen = ImageOps.exif_transpose(imagen)          # enderezar fotos de celular
+    imagen = ImageOps.grayscale(imagen.convert("RGB"))
+    lado = max(imagen.size)
+    if lado < 1800 or lado > 3500:                    # tamaño cómodo para leer
+        factor = (1800 if lado < 1800 else 3000) / lado
+        imagen = imagen.resize((int(imagen.width * factor), int(imagen.height * factor)))
+    suave = ImageOps.autocontrast(imagen.filter(ImageFilter.MedianFilter(3)))   # quita granitos
+    umbral = _umbral_otsu(suave)
+    blanco_negro = suave.point(lambda v: 255 if v > umbral else 0)
+    return [ImageOps.autocontrast(imagen), suave, blanco_negro]
+
+
+def limpiar_linea_ocr(linea: str) -> str:
+    """Quita de una línea leída de la foto lo que no es nombre (horas, cédulas, siglas, EPS...)."""
+    palabras = []
+    for p in re.split(r"[\s|]+", linea):
+        limpia = re.sub(r"[^\wáéíóúüñÁÉÍÓÚÜÑ\-]", "", p)
+        if not limpia or any(ch.isdigit() for ch in limpia):
+            continue
+        if limpia.lower() in RUIDO_OCR or len(limpia) == 1 and limpia.lower() not in ("y", "e"):
+            continue
+        palabras.append(limpia)
+    # Quitar restos sueltos al principio o al final ("e", "pd", "de"...)
+    while palabras and (len(palabras[-1]) <= 2 or palabras[-1].lower() in PARTICULAS):
+        palabras.pop()
+    while palabras and len(palabras[0]) <= 2:
+        palabras.pop(0)
+    return normalizar_nombre(" ".join(palabras))
+
+
+@st.cache_data(show_spinner="Leyendo la imagen…", max_entries=20)
+def nombres_desde_imagen(datos: bytes) -> list[str]:
+    """Lee el texto de una foto o captura y devuelve los posibles nombres, uno por línea."""
+    import pytesseract
+    idioma = "spa" if "spa" in pytesseract.get_languages(config="") else "eng"
+    mejor: list[str] = []
+    # Probar varias versiones de la imagen y formas de leer; quedarse con la que más nombres dé
+    for imagen in _versiones_imagen(datos):
+        for modo in ("--psm 4", "--psm 6"):
+            texto = pytesseract.image_to_string(imagen, lang=idioma, config=modo)
+            nombres = []
+            for linea in texto.splitlines():
+                nombre = limpiar_linea_ocr(linea)
+                if len(nombre.split()) >= 2 and nombre not in nombres:   # al menos 2 palabras
+                    nombres.append(nombre)
+            if len(nombres) > len(mejor):
+                mejor = nombres
+    return mejor
+
+def mensaje_error_lectura(e: Exception) -> str:
+    texto = str(e)
+    if "tesseract" in texto.lower() or type(e).__name__ == "TesseractNotFoundError":
+        return "el lector de imágenes (Tesseract) no está instalado en este equipo."
+    if "cannot identify image" in texto.lower():
+        return "el formato de la imagen no es compatible; prueba con JPG o PNG."
+    return texto
+
+
 def leer_archivo_pacientes(nombre_archivo: str, datos: bytes) -> list[str]:
     """Devuelve la lista de nombres (ya corregidos) de un archivo adjunto."""
     extension = nombre_archivo.lower().rsplit(".", 1)[-1]
@@ -203,6 +312,8 @@ def leer_archivo_pacientes(nombre_archivo: str, datos: bytes) -> list[str]:
             crudos = nombres_desde_tabla([linea.split(separador) for linea in texto.splitlines()])
         else:
             crudos = texto.splitlines()
+    elif extension in TIPOS_IMAGEN:
+        return nombres_desde_imagen(datos)
     elif extension == "xls":
         raise ValueError("el formato .xls antiguo no es compatible; en Excel usa «Guardar como» → .xlsx")
     else:
@@ -334,9 +445,13 @@ def cargar_archivo(i: int):
         poner_mensaje("warning", "Primero adjunta un archivo.")
         return
     try:
-        nombres = leer_archivo_pacientes(archivo.name, archivo.getvalue())
+        if es_imagen(archivo.name):
+            # De una foto se cargan los nombres ya revisados/corregidos en el cuadro
+            nombres = procesar_lista(st.session_state.get("revision_" + clave_archivo(i), ""))
+        else:
+            nombres = leer_archivo_pacientes(archivo.name, archivo.getvalue())
     except Exception as e:
-        poner_mensaje("error", f"No se pudo leer «{archivo.name}»: {e}")
+        poner_mensaje("error", f"No se pudo leer «{archivo.name}»: {mensaje_error_lectura(e)}")
         return
     if not nombres:
         poner_mensaje("warning", f"No se encontraron nombres de pacientes en «{archivo.name}».")
@@ -515,25 +630,35 @@ def panel_carga(i: int):
 
     with pestaña_adjuntar:
         archivo = st.file_uploader(
-            "Excel (.xlsx), CSV o texto (.txt)",
+            "Excel, CSV, texto o foto/captura de la lista",
             type=TIPOS_ARCHIVO,
             key=clave_archivo(i),
             help="Si el archivo tiene una columna llamada «Nombre», «Paciente» o «Apellidos» se usa esa. "
-                 "Si no, se detecta sola la columna con los nombres.",
+                 "Si no, se detecta sola la columna con los nombres. "
+                 "Si es una foto, se leen los nombres y puedes corregirlos antes de cargar.",
         )
         if archivo is not None:
             try:
                 vista = leer_archivo_pacientes(archivo.name, archivo.getvalue())
             except Exception as e:
-                st.error(f"No se pudo leer el archivo: {e}")
+                st.error(f"No se pudo leer el archivo: {mensaje_error_lectura(e)}")
                 vista = None
-            if vista:
+            if vista and es_imagen(archivo.name):
+                st.caption(f"Se leyeron **{len(vista)}** nombre(s) de la imagen. "
+                           "Revísalos y corrige o borra lo que haga falta antes de cargar:")
+                st.text_area("Nombres leídos (uno por línea)", value="\n".join(vista),
+                             height=180, key="revision_" + clave_archivo(i))
+                st.button(f"📥 Cargar estos nombres a {destino}", key=f"btn_archivo_{sufijo}",
+                          on_click=cargar_archivo, args=(i,), type="primary", width="stretch")
+            elif vista:
                 st.caption(f"Se encontraron **{len(vista)}** paciente(s): " + ", ".join(vista[:5])
                            + (" …" if len(vista) > 5 else ""))
                 st.button(f"📥 Cargar archivo a {destino}", key=f"btn_archivo_{sufijo}",
                           on_click=cargar_archivo, args=(i,), type="primary", width="stretch")
             elif vista is not None:
-                st.warning("No se encontraron nombres de pacientes en este archivo.")
+                st.warning("No se encontraron nombres de pacientes en este archivo."
+                           + (" Prueba con una foto más nítida, derecha y con buena luz."
+                              if es_imagen(archivo.name) else ""))
 
 
 def tarjeta_consultorio(c: dict, resaltar: bool, en_espera: int | None) -> str:
