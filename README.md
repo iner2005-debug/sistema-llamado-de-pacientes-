@@ -27,3 +27,20 @@ O se puede desplegar gratis en [Streamlit Community Cloud](https://streamlit.io/
 - La voz se genera con gTTS (Google), así que **necesita internet**, y los nombres de los pacientes se envían al servicio de Google para crear el audio.
 - La pantalla se maneja desde un solo computador; conviene conectarlo a un TV en la sala de espera.
 - Los datos se guardan solo mientras la pestaña está abierta. Si se recarga la página, se pierde la jornada.
+
+## Que la app no se "duerma" (Streamlit Cloud)
+
+Streamlit Community Cloud duerme las apps gratuitas después de unas 12 horas sin visitas. Este repositorio trae una tarea de GitHub Actions (`.github/workflows/mantener-despierta.yml`) que abre la app cada 6 horas y, si está dormida, pulsa el botón para despertarla.
+
+Para activarla:
+
+1. En GitHub, entra a **Settings → Secrets and variables → Actions → pestaña Variables → New repository variable**.
+2. Nombre: `APP_URL` — Valor: la dirección de tu app (por ejemplo `https://llamado-pacientes.streamlit.app`).
+3. Para probarla, ve a **Actions → Mantener la app despierta → Run workflow**.
+
+Nota: GitHub pausa las tareas programadas si el repositorio pasa 60 días sin cambios; si pasa, se reactiva desde la pestaña Actions.
+
+## Diseño en pantalla
+
+- En **PC** los consultorios se ven uno al lado del otro (hasta 4 por fila).
+- En **celular** se ven uno debajo del otro.
