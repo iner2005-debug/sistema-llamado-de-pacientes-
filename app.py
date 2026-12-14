@@ -107,10 +107,14 @@ def ahora() -> str:
 # =====================================================================
 # Estado de la sesión
 # =====================================================================
+MODO_POR_CONSULTORIO = "Una lista por consultorio"
+MODO_GENERAL = "Fila general compartida"
+
 VALORES_INICIALES = {
     "fase": "configuracion",   # "configuracion" o "trabajo"
-    "consultorios": [],        # [{"nombre": "1", "paciente": None, "llamados": 0}]
-    "fila": [],                # pacientes en espera
+    "modo": MODO_POR_CONSULTORIO,
+    "consultorios": [],        # [{"nombre": "1", "paciente": None, "llamados": 0, "fila": []}]
+    "fila": [],                # fila general (solo en modo compartido)
     "atendidos": [],
     "historial": [],           # registro de cada llamado
     "mensaje": None,
@@ -126,23 +130,44 @@ for clave, valor in VALORES_INICIALES.items():
 # =====================================================================
 # Acciones (se ejecutan ANTES de dibujar la pantalla, así nada sale atrasado)
 # =====================================================================
+def es_por_consultorio() -> bool:
+    return st.session_state.modo == MODO_POR_CONSULTORIO
+
+
+def fila_de(i: int) -> list:
+    """Devuelve la fila de la que toma pacientes el consultorio i."""
+    if es_por_consultorio():
+        return st.session_state.consultorios[i]["fila"]
+    return st.session_state.fila
+
+
+def total_en_espera() -> int:
+    if es_por_consultorio():
+        return sum(len(c["fila"]) for c in st.session_state.consultorios)
+    return len(st.session_state.fila)
+
+
 def iniciar_jornada():
     n = int(st.session_state.cfg_n)
-    nombres_cons = [
-        (st.session_state.get(f"cfg_cons_{i}") or str(i + 1)).strip() for i in range(n)
-    ]
-    pacientes = procesar_lista(st.session_state.get("cfg_lista", ""))
-    st.session_state.consultorios = [
-        {"nombre": nombre, "paciente": None, "llamados": 0} for nombre in nombres_cons
-    ]
-    st.session_state.fila = pacientes
+    modo = st.session_state.cfg_modo
+    consultorios = []
+    for i in range(n):
+        nombre = (st.session_state.get(f"cfg_cons_{i}") or str(i + 1)).strip()
+        fila = procesar_lista(st.session_state.get(f"cfg_lista_{i}", "")) if modo == MODO_POR_CONSULTORIO else []
+        consultorios.append({"nombre": nombre, "paciente": None, "llamados": 0, "fila": fila})
+
+    st.session_state.modo = modo
+    st.session_state.consultorios = consultorios
+    st.session_state.fila = procesar_lista(st.session_state.get("cfg_lista", "")) if modo == MODO_GENERAL else []
     st.session_state.atendidos = []
     st.session_state.historial = []
     st.session_state.audio = None
     st.session_state.ultimo_consultorio = None
     st.session_state.fase = "trabajo"
-    if pacientes:
-        poner_mensaje("success", f"Jornada iniciada: {n} consultorio(s) y {len(pacientes)} paciente(s) en fila.")
+
+    total = total_en_espera()
+    if total:
+        poner_mensaje("success", f"Jornada iniciada: {n} consultorio(s) y {total} paciente(s) en espera.")
     else:
         poner_mensaje("info", f"Jornada iniciada con {n} consultorio(s). Agrega pacientes desde el menú lateral.")
 
@@ -183,11 +208,12 @@ def cerrar_paciente_actual(i: int):
 
 def llamar_siguiente(i: int):
     cerrar_paciente_actual(i)
-    if not st.session_state.fila:
-        poner_mensaje("warning", "No quedan pacientes en la fila.")
-        return
     c = st.session_state.consultorios[i]
-    c["paciente"] = st.session_state.fila.pop(0)
+    fila = fila_de(i)
+    if not fila:
+        poner_mensaje("warning", f"No quedan pacientes en la fila del consultorio {c['nombre']}.")
+        return
+    c["paciente"] = fila.pop(0)
     c["llamados"] = 1
     anunciar(i)
 
@@ -208,8 +234,8 @@ def marcar_atendido(i: int):
 def no_llego(i: int):
     c = st.session_state.consultorios[i]
     if c["paciente"]:
-        st.session_state.fila.append(c["paciente"])
-        poner_mensaje("warning", f"↩️ {c['paciente']} no se presentó: se pasó al final de la fila.")
+        fila_de(i).append(c["paciente"])
+        poner_mensaje("warning", f"↩️ {c['paciente']} no se presentó: se pasó al final de la fila del consultorio {c['nombre']}.")
     c["paciente"] = None
     c["llamados"] = 0
 
@@ -219,19 +245,27 @@ def agregar_paciente():
     if len(nombre) < 2:
         poner_mensaje("warning", "Escribe un nombre válido.")
         return
-    if st.session_state.get("nuevo_prioritario"):
-        st.session_state.fila.insert(0, nombre)
-        poner_mensaje("success", f"➕ {nombre} agregado de PRIMERO en la fila.")
+    if es_por_consultorio():
+        i = int(st.session_state.get("nuevo_consultorio") or 0)
+        fila = fila_de(i)
+        donde = f"la fila del consultorio {st.session_state.consultorios[i]['nombre']}"
     else:
-        st.session_state.fila.append(nombre)
-        poner_mensaje("success", f"➕ {nombre} agregado al final de la fila.")
+        fila = st.session_state.fila
+        donde = "la fila general"
+    if st.session_state.get("nuevo_prioritario"):
+        fila.insert(0, nombre)
+        poner_mensaje("success", f"➕ {nombre} agregado de PRIMERO en {donde}.")
+    else:
+        fila.append(nombre)
+        poner_mensaje("success", f"➕ {nombre} agregado al final de {donde}.")
     st.session_state.nuevo_paciente = ""
     st.session_state.nuevo_prioritario = False
 
 
-def quitar_de_fila(pos: int):
-    if 0 <= pos < len(st.session_state.fila):
-        nombre = st.session_state.fila.pop(pos)
+def quitar_de_fila(i: int, pos: int):
+    fila = fila_de(i)
+    if 0 <= pos < len(fila):
+        nombre = fila.pop(pos)
         poner_mensaje("info", f"🗑️ {nombre} se quitó de la fila.")
 
 
@@ -268,30 +302,59 @@ def pantalla_configuracion():
     )
     n = int(st.session_state.cfg_n)
 
-    with st.expander("Número o nombre de cada consultorio (opcional)"):
-        columnas = st.columns(min(n, 4))
-        for i in range(n):
-            columnas[i % len(columnas)].text_input(
-                f"Consultorio {i + 1}", value=str(i + 1), key=f"cfg_cons_{i}"
-            )
-
-    st.text_area(
-        "Pega la lista general de pacientes (uno por línea):",
-        placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
-        height=220,
-        key="cfg_lista",
+    st.radio(
+        "¿Cómo se reparten los pacientes?",
+        [MODO_POR_CONSULTORIO, MODO_GENERAL],
+        key="cfg_modo",
+        horizontal=True,
+        help="Por consultorio: cada médico tiene su propia lista. "
+             "Fila general: el consultorio que se desocupe llama al siguiente de una sola lista.",
     )
 
-    pacientes = procesar_lista(st.session_state.get("cfg_lista", ""))
-    if pacientes:
-        st.caption(f"Así se mostrarán y leerán ({len(pacientes)} pacientes):")
-        st.write(", ".join(pacientes[:15]) + (" …" if len(pacientes) > 15 else ""))
+    if st.session_state.cfg_modo == MODO_POR_CONSULTORIO:
+        st.caption("Pega en cada consultorio su lista de pacientes, uno por línea. "
+                   "Los nombres se corrigen solos.")
+        por_fila = min(n, 3)
+        for inicio in range(0, n, por_fila):
+            columnas = st.columns(por_fila)
+            for j, i in enumerate(range(inicio, min(inicio + por_fila, n))):
+                with columnas[j]:
+                    st.text_input("Número o nombre del consultorio", value=str(i + 1), key=f"cfg_cons_{i}")
+                    st.text_area(
+                        "Pacientes",
+                        placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
+                        height=180,
+                        key=f"cfg_lista_{i}",
+                    )
+                    pacientes = procesar_lista(st.session_state.get(f"cfg_lista_{i}", ""))
+                    if pacientes:
+                        st.caption(f"{len(pacientes)} paciente(s): " + ", ".join(pacientes[:6])
+                                   + (" …" if len(pacientes) > 6 else ""))
+    else:
+        with st.expander("Número o nombre de cada consultorio (opcional)"):
+            columnas = st.columns(min(n, 4))
+            for i in range(n):
+                columnas[i % len(columnas)].text_input(
+                    f"Consultorio {i + 1}", value=str(i + 1), key=f"cfg_cons_{i}"
+                )
+
+        st.text_area(
+            "Pega la lista general de pacientes (uno por línea):",
+            placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
+            height=220,
+            key="cfg_lista",
+        )
+        pacientes = procesar_lista(st.session_state.get("cfg_lista", ""))
+        if pacientes:
+            st.caption(f"Así se mostrarán y leerán ({len(pacientes)} pacientes):")
+            st.write(", ".join(pacientes[:15]) + (" …" if len(pacientes) > 15 else ""))
 
     st.button("▶️ Iniciar jornada", type="primary", on_click=iniciar_jornada)
 
 
-def tarjeta_consultorio(c: dict, resaltar: bool) -> str:
+def tarjeta_consultorio(c: dict, resaltar: bool, en_espera: int | None) -> str:
     nombre_cons = html.escape(c["nombre"])
+    faltan = f'<div class="info">En espera: {en_espera}</div>' if en_espera is not None else ""
     if c["paciente"]:
         clase = "ultimo" if c["llamados"] >= MAX_LLAMADOS else ("activa" if resaltar else "")
         etiqueta = "ÚLTIMO LLAMADO" if c["llamados"] >= MAX_LLAMADOS else f"Llamado {c['llamados']} de {MAX_LLAMADOS}"
@@ -302,7 +365,7 @@ def tarjeta_consultorio(c: dict, resaltar: bool) -> str:
     else:
         clase = ""
         cuerpo = '<div class="libre">Disponible</div>'
-    return f'<div class="tarjeta {clase}"><div class="cons">Consultorio {nombre_cons}</div>{cuerpo}</div>'
+    return f'<div class="tarjeta {clase}"><div class="cons">Consultorio {nombre_cons}</div>{cuerpo}{faltan}</div>'
 
 
 def pantalla_trabajo():
@@ -312,19 +375,35 @@ def pantalla_trabajo():
     with st.sidebar:
         st.header("➕ Agregar paciente")
         st.text_input("Nombre del paciente", key="nuevo_paciente", placeholder="Ej: CARLOS RAMIREZ")
+        consultorios = st.session_state.consultorios
+        if es_por_consultorio():
+            st.selectbox(
+                "Consultorio",
+                options=list(range(len(consultorios))),
+                format_func=lambda i: f"Consultorio {consultorios[i]['nombre']}",
+                key="nuevo_consultorio",
+            )
         st.checkbox("Prioritario (ponerlo de primero)", key="nuevo_prioritario")
         st.button("Agregar a la fila", on_click=agregar_paciente, type="primary")
 
         st.divider()
-        st.header(f"🧾 Fila de espera ({len(st.session_state.fila)})")
-        if st.session_state.fila:
-            for pos, nombre in enumerate(st.session_state.fila):
+        st.header(f"🧾 En espera ({total_en_espera()})")
+
+        def lista_con_quitar(i: int, fila: list):
+            if not fila:
+                st.caption("Sin pacientes en espera.")
+            for pos, nombre in enumerate(fila):
                 col_nombre, col_btn = st.columns([5, 1])
                 col_nombre.write(f"{pos + 1}. {nombre}")
-                col_btn.button("✖", key=f"quitar_{pos}_{nombre}", on_click=quitar_de_fila,
-                               args=(pos,), help="Quitar de la fila")
+                col_btn.button("✖", key=f"quitar_{i}_{pos}_{nombre}", on_click=quitar_de_fila,
+                               args=(i, pos), help="Quitar de la fila")
+
+        if es_por_consultorio():
+            for i, c in enumerate(consultorios):
+                with st.expander(f"Consultorio {c['nombre']} ({len(c['fila'])})"):
+                    lista_con_quitar(i, c["fila"])
         else:
-            st.caption("La fila está vacía.")
+            lista_con_quitar(0, st.session_state.fila)
 
         st.divider()
         if st.session_state.historial:
@@ -341,7 +420,7 @@ def pantalla_trabajo():
     mostrar_mensaje()
 
     m1, m2, m3 = st.columns(3)
-    m1.metric("En espera", len(st.session_state.fila))
+    m1.metric("En espera", total_en_espera())
     m2.metric("En consulta", sum(1 for c in st.session_state.consultorios if c["paciente"]))
     m3.metric("Atendidos", len(st.session_state.atendidos))
 
@@ -353,10 +432,14 @@ def pantalla_trabajo():
             c = consultorios[i]
             with columnas[j]:
                 st.markdown(
-                    tarjeta_consultorio(c, resaltar=(i == st.session_state.ultimo_consultorio)),
+                    tarjeta_consultorio(
+                        c,
+                        resaltar=(i == st.session_state.ultimo_consultorio),
+                        en_espera=len(c["fila"]) if es_por_consultorio() else None,
+                    ),
                     unsafe_allow_html=True,
                 )
-                hay_fila = bool(st.session_state.fila)
+                hay_fila = bool(fila_de(i))
                 st.button("📢 Llamar siguiente", key=f"sig_{i}", type="primary",
                           on_click=llamar_siguiente, args=(i,), disabled=not hay_fila,
                           width="stretch")
