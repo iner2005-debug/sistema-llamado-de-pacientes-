@@ -42,6 +42,23 @@ ESTILOS = """
 .tarjeta .pac { font-size: 1.9rem; font-weight: 800; color: #0f172a; margin: 8px 0; line-height: 1.15; }
 .tarjeta .libre { font-size: 1.3rem; color: #94a3b8; font-weight: 600; margin: 8px 0; }
 .tarjeta .info { font-size: .95rem; color: #475569; }
+
+/* Celular / pantallas angostas: consultorios uno debajo del otro (vertical) */
+@media (max-width: 768px) {
+    div[data-testid="stHorizontalBlock"] {
+        flex-direction: column !important;
+        flex-wrap: nowrap !important;
+        gap: .5rem !important;
+    }
+    div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+    div[data-testid="stHorizontalBlock"] > div[data-testid="column"] {
+        width: 100% !important;
+        flex: 1 1 100% !important;
+        min-width: 100% !important;
+    }
+    .tarjeta { min-height: 120px; }
+    .tarjeta .pac { font-size: 1.6rem; }
+}
 </style>
 """
 
@@ -415,10 +432,15 @@ def pantalla_trabajo():
             st.button("📥 Cargar a la fila general", on_click=cargar_pacientes, args=(-1,))
 
     consultorios = st.session_state.consultorios
-    por_fila = min(len(consultorios), 3)
-    for inicio in range(0, len(consultorios), por_fila):
+    # En PC los consultorios van uno al lado del otro (horizontal): hasta 4 por
+    # fila y repartidos parejo (5 → 3+2, 6 → 3+3, 7 → 4+3...).
+    # En celular el CSS de arriba los pone uno debajo del otro.
+    n = len(consultorios)
+    filas = -(-n // 4)            # número de filas necesarias
+    por_fila = -(-n // filas)     # consultorios por fila, repartidos parejo
+    for inicio in range(0, n, por_fila):
         columnas = st.columns(por_fila)
-        for j, i in enumerate(range(inicio, min(inicio + por_fila, len(consultorios)))):
+        for j, i in enumerate(range(inicio, min(inicio + por_fila, n))):
             c = consultorios[i]
             with columnas[j]:
                 st.markdown(
