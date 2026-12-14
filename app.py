@@ -149,27 +149,43 @@ def total_en_espera() -> int:
 
 def iniciar_jornada():
     n = int(st.session_state.cfg_n)
-    modo = st.session_state.cfg_modo
-    consultorios = []
-    for i in range(n):
-        nombre = (st.session_state.get(f"cfg_cons_{i}") or str(i + 1)).strip()
-        fila = procesar_lista(st.session_state.get(f"cfg_lista_{i}", "")) if modo == MODO_POR_CONSULTORIO else []
-        consultorios.append({"nombre": nombre, "paciente": None, "llamados": 0, "fila": fila})
-
-    st.session_state.modo = modo
-    st.session_state.consultorios = consultorios
-    st.session_state.fila = procesar_lista(st.session_state.get("cfg_lista", "")) if modo == MODO_GENERAL else []
+    st.session_state.modo = st.session_state.get("cfg_modo", MODO_POR_CONSULTORIO)
+    st.session_state.consultorios = [
+        {"nombre": str(i + 1), "paciente": None, "llamados": 0, "fila": []} for i in range(n)
+    ]
+    st.session_state.fila = []
     st.session_state.atendidos = []
     st.session_state.historial = []
     st.session_state.audio = None
     st.session_state.ultimo_consultorio = None
     st.session_state.fase = "trabajo"
-
-    total = total_en_espera()
-    if total:
-        poner_mensaje("success", f"Jornada iniciada: {n} consultorio(s) y {total} paciente(s) en espera.")
+    if es_por_consultorio():
+        poner_mensaje("info", f"Se montaron {n} consultorio(s). Carga los pacientes de cada uno en su recuadro «📋 Cargar pacientes».")
     else:
-        poner_mensaje("info", f"Jornada iniciada con {n} consultorio(s). Agrega pacientes desde el menú lateral.")
+        poner_mensaje("info", f"Se montaron {n} consultorio(s). Carga la lista general en «📋 Cargar pacientes a la fila general».")
+
+
+def cargar_pacientes(i: int):
+    """Carga la lista pegada en el recuadro del consultorio i (o en la fila general si i == -1)."""
+    clave = "carga_general" if i < 0 else f"carga_{i}"
+    nombres = procesar_lista(st.session_state.get(clave, ""))
+    if not nombres:
+        poner_mensaje("warning", "Pega al menos un nombre para cargar.")
+        return
+    if i < 0:
+        st.session_state.fila.extend(nombres)
+        donde = "la fila general"
+    else:
+        st.session_state.consultorios[i]["fila"].extend(nombres)
+        donde = f"el consultorio {st.session_state.consultorios[i]['nombre']}"
+    st.session_state[clave] = ""
+    poner_mensaje("success", f"📋 {len(nombres)} paciente(s) cargados en {donde}.")
+
+
+def renombrar_consultorio(i: int):
+    nuevo = (st.session_state.get(f"nombre_{i}") or "").strip()
+    if nuevo:
+        st.session_state.consultorios[i]["nombre"] = nuevo
 
 
 def anunciar(i: int):
@@ -272,6 +288,8 @@ def quitar_de_fila(i: int, pos: int):
 def nueva_jornada():
     st.session_state.fase = "configuracion"
     st.session_state.audio = None
+    for clave in [k for k in st.session_state.keys() if k.startswith(("nombre_", "carga_"))]:
+        del st.session_state[clave]
     st.session_state.mensaje = None
 
 
@@ -294,62 +312,23 @@ def mostrar_mensaje():
 
 def pantalla_configuracion():
     st.title("🏥 Sistema de Llamado de Pacientes")
-    st.subheader("Configurar la jornada")
+    st.subheader("Iniciar jornada")
 
     st.number_input(
         "¿Con cuántos consultorios vamos a trabajar?",
         min_value=1, max_value=12, value=2, step=1, key="cfg_n",
     )
-    n = int(st.session_state.cfg_n)
 
-    st.radio(
-        "¿Cómo se reparten los pacientes?",
-        [MODO_POR_CONSULTORIO, MODO_GENERAL],
-        key="cfg_modo",
-        horizontal=True,
-        help="Por consultorio: cada médico tiene su propia lista. "
-             "Fila general: el consultorio que se desocupe llama al siguiente de una sola lista.",
-    )
-
-    if st.session_state.cfg_modo == MODO_POR_CONSULTORIO:
-        st.caption("Pega en cada consultorio su lista de pacientes, uno por línea. "
-                   "Los nombres se corrigen solos.")
-        por_fila = min(n, 3)
-        for inicio in range(0, n, por_fila):
-            columnas = st.columns(por_fila)
-            for j, i in enumerate(range(inicio, min(inicio + por_fila, n))):
-                with columnas[j]:
-                    st.text_input("Número o nombre del consultorio", value=str(i + 1), key=f"cfg_cons_{i}")
-                    st.text_area(
-                        "Pacientes",
-                        placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
-                        height=180,
-                        key=f"cfg_lista_{i}",
-                    )
-                    pacientes = procesar_lista(st.session_state.get(f"cfg_lista_{i}", ""))
-                    if pacientes:
-                        st.caption(f"{len(pacientes)} paciente(s): " + ", ".join(pacientes[:6])
-                                   + (" …" if len(pacientes) > 6 else ""))
-    else:
-        with st.expander("Número o nombre de cada consultorio (opcional)"):
-            columnas = st.columns(min(n, 4))
-            for i in range(n):
-                columnas[i % len(columnas)].text_input(
-                    f"Consultorio {i + 1}", value=str(i + 1), key=f"cfg_cons_{i}"
-                )
-
-        st.text_area(
-            "Pega la lista general de pacientes (uno por línea):",
-            placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
-            height=220,
-            key="cfg_lista",
+    with st.expander("Opciones avanzadas"):
+        st.radio(
+            "¿Cómo se reparten los pacientes?",
+            [MODO_POR_CONSULTORIO, MODO_GENERAL],
+            key="cfg_modo",
+            help="Por consultorio: cada médico tiene su propia lista. "
+                 "Fila general: el consultorio que se desocupe llama al siguiente de una sola lista.",
         )
-        pacientes = procesar_lista(st.session_state.get("cfg_lista", ""))
-        if pacientes:
-            st.caption(f"Así se mostrarán y leerán ({len(pacientes)} pacientes):")
-            st.write(", ".join(pacientes[:15]) + (" …" if len(pacientes) > 15 else ""))
 
-    st.button("▶️ Iniciar jornada", type="primary", on_click=iniciar_jornada)
+    st.button("▶️ Montar consultorios", type="primary", on_click=iniciar_jornada)
 
 
 def tarjeta_consultorio(c: dict, resaltar: bool, en_espera: int | None) -> str:
@@ -424,6 +403,17 @@ def pantalla_trabajo():
     m2.metric("En consulta", sum(1 for c in st.session_state.consultorios if c["paciente"]))
     m3.metric("Atendidos", len(st.session_state.atendidos))
 
+    if not es_por_consultorio():
+        vacia = not st.session_state.fila and not any(c["paciente"] for c in st.session_state.consultorios)
+        with st.expander("📋 Cargar pacientes a la fila general", expanded=vacia):
+            st.text_area(
+                "Pacientes (uno por línea)",
+                placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
+                height=180,
+                key="carga_general",
+            )
+            st.button("📥 Cargar a la fila general", on_click=cargar_pacientes, args=(-1,))
+
     consultorios = st.session_state.consultorios
     por_fila = min(len(consultorios), 3)
     for inicio in range(0, len(consultorios), por_fila):
@@ -451,6 +441,24 @@ def pantalla_trabajo():
                               args=(i,), width="stretch")
                     b3.button("↩️ No llegó", key=f"no_{i}", on_click=no_llego,
                               args=(i,), width="stretch")
+
+                # Recuadro propio del consultorio: nombre y carga de pacientes
+                titulo = "📋 Cargar pacientes" if es_por_consultorio() else "⚙️ Nombre del consultorio"
+                vacio = es_por_consultorio() and not c["fila"] and not c["paciente"]
+                with st.expander(titulo, expanded=vacio):
+                    if f"nombre_{i}" not in st.session_state:
+                        st.session_state[f"nombre_{i}"] = c["nombre"]
+                    st.text_input("Número o nombre del consultorio", key=f"nombre_{i}",
+                                  on_change=renombrar_consultorio, args=(i,))
+                    if es_por_consultorio():
+                        st.text_area(
+                            "Pacientes (uno por línea)",
+                            placeholder="MARIA GARCIA\njuan perez\n3. Ana Lopez",
+                            height=150,
+                            key=f"carga_{i}",
+                        )
+                        st.button("📥 Cargar a este consultorio", key=f"btn_carga_{i}",
+                                  on_click=cargar_pacientes, args=(i,), width="stretch")
 
     if st.session_state.historial:
         st.divider()

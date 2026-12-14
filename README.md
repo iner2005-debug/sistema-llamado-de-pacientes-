@@ -4,10 +4,9 @@ Aplicación en Streamlit para llamar pacientes por voz (español de Colombia) a 
 
 ## Funciones
 
-- Al iniciar pregunta **con cuántos consultorios** se va a trabajar (1 a 12) y permite ponerles número o nombre.
-- Dos formas de repartir pacientes:
-  - **Una lista por consultorio** (por defecto): se pega la lista de cada médico en su consultorio y cada uno llama solo a sus pacientes.
-  - **Fila general compartida**: una sola lista; el consultorio que se desocupe llama al siguiente.
+- Al iniciar **solo pregunta con cuántos consultorios** se va a trabajar (1 a 12) y los monta todos en pantalla.
+- Cada consultorio tiene su recuadro **📋 Cargar pacientes** para ponerle número o nombre y pegar su lista (uno por línea). Se pueden cargar más pacientes en cualquier momento.
+- En *Opciones avanzadas* se puede escoger **Fila general compartida**: una sola lista y el consultorio que se desocupe llama al siguiente.
 - Los nombres se **corrigen automáticamente**: primera letra en mayúscula y el resto en minúscula (`MARIA DE LOS ANGELES` → `Maria de los Angeles`). Así la voz no deletrea. También se quitan números, viñetas y signos sobrantes.
 - Cada consultorio tiene su tarjeta en pantalla con los botones **Llamar siguiente**, **Repetir**, **Atendido** y **No llegó** (este último devuelve al paciente al final de su fila). En modo por consultorio cada tarjeta muestra cuántos pacientes le faltan.
 - Al tercer llamado se anuncia **"Último llamado"** y la tarjeta se pone en rojo.
